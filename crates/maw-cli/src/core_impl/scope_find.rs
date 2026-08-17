@@ -511,7 +511,13 @@ fn current_xdg_env() -> MawXdgEnv {
 }
 
 fn ghq_root() -> std::path::PathBuf {
-    ghq_root_resolve(std::env::var_os("GHQ_ROOT"), ghq_root_from_git_config, std::env::var_os("HOME"))
+    if let Some(value) = std::env::var_os("GHQ_ROOT") {
+        return ghq_root_strip_host(std::path::PathBuf::from(value));
+    }
+    if let Some(value) = super::config::configured_ghq_root() {
+        return ghq_root_strip_host(value);
+    }
+    ghq_root_resolve(None, ghq_root_from_git_config, std::env::var_os("HOME"))
 }
 
 // Resolution order mirrors ghq itself: $GHQ_ROOT env → `git config ghq.root` → ~/Code.

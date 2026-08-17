@@ -3,7 +3,7 @@ const DISPATCH_136: &[DispatcherEntry] = &[DispatcherEntry {
     handler: Handler::Sync(config_run_command),
 }];
 
-const CONFIG_USAGE: &str = "usage: maw config <show|sources|explain <key>|set <key> <value>> [--json]";
+const CONFIG_USAGE: &str = "usage: maw config <show|get|sources|explain <key>|set <key> <value>> [--json]";
 
 fn config_run_command(argv: &[String]) -> CliOutput {
     match config_dispatch(argv) {
@@ -27,6 +27,7 @@ fn config_dispatch(argv: &[String]) -> Result<String, String> {
     match sub {
         "set" => config_set(argv, json),
         "show" => config_show(reveal),
+        "get" => config_get(argv, json),
         "sources" => config_sources(json),
         "explain" => config_explain(argv, json),
         _ => Err(CONFIG_USAGE.to_owned()),
@@ -48,7 +49,8 @@ fn config_set(argv: &[String], json: bool) -> Result<String, String> {
     let value = match key {
         "node" => serde_json::Value::String(config_validate_node(raw)?),
         "port" => serde_json::Value::Number(config_validate_port(raw)?.into()),
-        _ => return Err("maw config: native set currently supports node|port".to_owned()),
+        "ghq_root" => serde_json::Value::String(config_validate_ghq_root(raw)?),
+        _ => return Err("maw config: native set currently supports node|port|ghq_root".to_owned()),
     };
     let mut config = config_read_target()?;
     let before = config.clone();
@@ -78,6 +80,29 @@ fn config_set(argv: &[String], json: bool) -> Result<String, String> {
                 .map_err(|error| format!("maw config: failed to render value: {error}"))?
         ))
     }
+}
+
+fn config_get(argv: &[String], json: bool) -> Result<String, String> {
+    let key = argv.get(1).ok_or_else(|| "usage: maw config get <key>".to_owned())?;
+    let loaded = config_load_layers()?;
+    let value = config_value_at_path(&loaded.config, key).cloned().unwrap_or(serde_json::Value::Null);
+    if json {
+        return serde_json::to_string_pretty(&serde_json::json!({"key": key, "value": value}))
+            .map(|body| format!("{body}\n"))
+            .map_err(|error| format!("maw config: failed to render value: {error}"));
+    }
+    match value {
+        serde_json::Value::String(value) => Ok(format!("{value}\n")),
+        value => serde_json::to_string(&value).map(|body| format!("{body}\n")).map_err(|error| error.to_string()),
+    }
+}
+
+fn config_validate_ghq_root(raw: &str) -> Result<String, String> {
+    let value = raw.trim();
+    if value.is_empty() || value.starts_with('-') {
+        return Err("maw config: ghq_root must be a non-empty path".to_owned());
+    }
+    Ok(value.to_owned())
 }
 
 fn config_show(reveal: bool) -> Result<String, String> {
@@ -281,6 +306,16 @@ fn config_load_layers() -> Result<ConfigLoadedLayers, String> {
     let mut warnings = config_shadow_warnings(&provenance);
     warnings.extend(config_legacy_alias_warnings(&merged));
     Ok(ConfigLoadedLayers { config: merged, sources, provenance, warnings })
+}
+
+pub(super) fn configured_ghq_root() -> Option<std::path::PathBuf> {
+    let loaded = config_load_layers().ok()?;
+    let value = loaded.config.get("ghq_root").or_else(|| loaded.config.get("ghqRoot"))?.as_str()?.trim();
+    if value.is_empty() { return None; }
+    if let Some(rest) = value.strip_prefix("~/") {
+        return std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(rest));
+    }
+    Some(std::path::PathBuf::from(value))
 }
 
 /// Legacy maw-js-era top-level key naming the default engine (#682). Still
@@ -659,7 +694,7 @@ mod config_tests {
     fn config_unknown_subcommand_reports_native_usage() {
         let output = super::config_run_command(&["unknown".to_owned()]);
         assert_eq!(output.code, 1);
-        assert!(output.stderr.contains("usage: maw config <show|sources|explain <key>|set <key> <value>> [--json]"));
+        assert!(output.stderr.contains("usage: maw config <show|get|sources|explain <key>|set <key> <value>> [--json]"));
     }
 
     #[test]
@@ -685,6 +720,29 @@ mod config_tests {
             std::fs::read_to_string(root.join("config/maw.config.50.json")).expect("config body");
         assert!(body.contains("\"node\": \"new-node\""));
         assert!(!root.join("config/maw.config.50.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn config_set_accepts_ghq_root_as_the_persisted_source_of_truth() {
+        let _lock = super::env_test_lock();
+        let _home = EnvVarRestore::capture("MAW_HOME");
+        let _config = EnvVarRestore::capture("MAW_CONFIG_DIR");
+        let root = std::env::temp_dir().join(format!("maw-rs-config-ghq-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::env::remove_var("MAW_HOME");
+        std::env::set_var("MAW_CONFIG_DIR", root.join("config"));
+
+        config_dispatch(&[
+            "set".to_owned(),
+            "ghq_root".to_owned(),
+            "/migrated/fleet".to_owned(),
+        ])
+        .expect("ghq_root should be writable");
+
+        let loaded = config_load_layers().expect("config loads");
+        assert_eq!(loaded.config["ghq_root"], "/migrated/fleet");
+        assert_eq!(configured_ghq_root(), Some(std::path::PathBuf::from("/migrated/fleet")));
         let _ = std::fs::remove_dir_all(root);
     }
 

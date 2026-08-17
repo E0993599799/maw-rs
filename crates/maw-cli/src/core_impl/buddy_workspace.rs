@@ -289,6 +289,12 @@ fn bud_validate_options(options: BudOptions) -> Result<BudOptions, String> {
 fn bud_run_options(options: &BudOptions, gh: &mut impl BudGhGitRunner, fs: &mut impl BudFs, wake: &mut impl BudWakeRunner, http: &mut impl BudHttpClient) -> Result<String, String> {
     if options.from_repo.is_some() { return bud_from_repo(options, gh, fs); }
     let ctx = bud_context(options, gh)?;
+    if bud_is_existing_projection(&ctx, fs) {
+        if options.dry_run {
+            return Ok(format!("\n  \x1b[36m⬡\x1b[0m [dry-run] would reuse existing MAW projection: {}\n  \x1b[36m⬡\x1b[0m [dry-run] would attach/wake {} without writing the repository\n\n", ctx.repo_path.display(), ctx.stem));
+        }
+        return bud_attach_existing(&ctx, options, wake);
+    }
     if options.dry_run { return Ok(bud_dry_run(&ctx, options)); }
     let extraction_warning = if let Some(prefix) = &options.prefix {
         bud_extract_prefix(&ctx, prefix, gh, fs)?
@@ -304,6 +310,16 @@ fn bud_run_options(options: &BudOptions, gh: &mut impl BudGhGitRunner, fs: &mut 
     }
     bud_finalize(&ctx, options, gh, fs, wake)
         .map(|output| format!("{}{output}", extraction_warning.unwrap_or_default()))
+}
+
+fn bud_is_existing_projection(ctx: &BudContext, fs: &impl BudFs) -> bool {
+    fs.bud_exists(&ctx.repo_path.join(".fleet-home")) || fs.bud_exists(&ctx.repo_path.join(".oracle-folder/.fleet-home"))
+}
+
+fn bud_attach_existing(ctx: &BudContext, options: &BudOptions, wake: &mut impl BudWakeRunner) -> Result<String, String> {
+    let mut out = format!("  \x1b[32m✓\x1b[0m existing MAW projection detected: {}\n  reusing {} without overwrite or recreation\n", ctx.repo_path.display(), ctx.stem);
+    bud_wake(ctx, options, wake, &mut out);
+    Ok(out)
 }
 
 fn bud_context(options: &BudOptions, gh: &mut impl BudGhGitRunner) -> Result<BudContext, String> {
@@ -1104,6 +1120,29 @@ mod bud_tests {
         assert!(String::from_utf8(fs.files[&repo.join(".envrc")].clone()).unwrap().contains("CLAUDE_TOKEN_NAME=\"duo\""));
         assert!(gh.calls.iter().any(|(program, args)| program == "direnv" && args == &["allow".to_owned(), path_string(repo)]));
         assert_eq!(wake.calls.len(), 1);
+    }
+
+    #[test]
+    fn bud_reuses_existing_fleet_projection_without_overwrite() {
+        let _guard = env_test_lock();
+        let _restore_ghq = EnvVarRestore::capture("GHQ_ROOT");
+        std::env::set_var("GHQ_ROOT", "/repos");
+        let mut gh = FakeGh::default();
+        let mut fs = FakeFs::default();
+        let mut wake = FakeWake::default();
+        let mut http = FakeHttp::default();
+        let repo = std::path::Path::new("/repos/github.com/E0993599799/aris-oracle");
+        fs.files.insert(repo.join(".fleet-home"), b"/mnt/d/royal-master-oracle/aris-oracle\n".to_vec());
+        fs.files.insert(repo.join("CLAUDE.md"), b"existing\n".to_vec());
+
+        let out = bud_run_with(&bud_args(&["aris", "--org", "E0993599799"]), &mut gh, &mut fs, &mut wake, &mut http);
+
+        assert_eq!(out.code, 0);
+        assert!(out.stdout.contains("existing MAW projection detected"), "{}", out.stdout);
+        assert!(out.stdout.contains("without overwrite or recreation"), "{}", out.stdout);
+        assert_eq!(wake.calls.len(), 1);
+        assert!(gh.calls.is_empty(), "existing projections must not invoke gh/ghq: {:?}", gh.calls);
+        assert_eq!(fs.files[&repo.join("CLAUDE.md")], b"existing\n");
     }
 
     #[test]

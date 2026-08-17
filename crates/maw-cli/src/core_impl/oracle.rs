@@ -142,7 +142,7 @@ fn oracle_list(opts: &OracleListOptions, tmux: &mut OracleTmux) -> Result<String
         oracle_write_registry(&registry)?;
         registry
     } else {
-        oracle_read_registry()
+        oracle_read_registry_fresh()?
     };
     let awake = tmux.oracle_awake_oracles();
     let mut entries = oracle_enriched_entries(&registry, &awake);
@@ -217,7 +217,7 @@ fn oracle_search(argv: &[String], tmux: &mut OracleTmux) -> Result<String, Strin
     let query = argv.get(1).ok_or_else(|| "usage: maw oracle search <query>".to_owned())?;
     oracle_validate_name(query, "query")?;
     let opts = oracle_parse_list_options(argv, 2)?;
-    let registry = oracle_read_registry();
+    let registry = oracle_read_registry_fresh()?;
     let awake = tmux.oracle_awake_oracles();
     let mut matched = oracle_enriched_entries(&registry, &awake).into_iter().filter(|entry| oracle_entry_haystack(entry).contains(&query.to_lowercase())).collect::<Vec<_>>();
     if opts.awake { matched.retain(|entry| awake.contains_key(&entry.name)); }
@@ -232,7 +232,7 @@ fn oracle_search(argv: &[String], tmux: &mut OracleTmux) -> Result<String, Strin
 fn oracle_about(argv: &[String], tmux: &mut OracleTmux) -> Result<String, String> {
     let name = argv.get(1).ok_or_else(|| ORACLE_USAGE.to_owned())?;
     oracle_validate_name(name, "name")?;
-    let registry = oracle_read_registry();
+    let registry = oracle_read_registry_fresh()?;
     let awake = tmux.oracle_awake_oracles();
     let entry = registry.oracles.iter().find(|entry| entry.name == *name).cloned().or_else(|| oracle_discover_one(name, tmux)).ok_or_else(|| format!("no oracle named '{name}' — try: maw oracle ls"))?;
     let session = awake.get(&entry.name).map_or("(none)", String::as_str);
@@ -257,7 +257,7 @@ fn oracle_get_nickname(argv: &[String]) -> Result<String, String> {
     let name = argv.get(1).ok_or_else(|| "usage: maw oracle get-nickname <oracle>".to_owned())?;
     oracle_validate_name(name, "name")?;
     let json = oracle_parse_json_flag(argv, 2)?;
-    let registry = oracle_read_registry();
+    let registry = oracle_read_registry_fresh()?;
     let value = registry.oracles.iter().find(|entry| entry.name == *name).and_then(|entry| entry.nickname.clone().or_else(|| oracle_read_nickname(&entry.local_path)));
     if json { return Ok(format!("{}\n", serde_json::json!({"schema":1,"name":name,"nickname":value}))); }
     value.map_or_else(|| Err(format!("no nickname set for {name}")), |value| Ok(format!("{value}\n")))
@@ -289,14 +289,25 @@ fn oracle_scan_registry_with_progress(verbose: bool, show_progress: bool) -> Res
     let mut entries = Vec::<OracleEntry>::new();
     let mut progress = String::new();
     let root = ghq_root();
-    let repos_root = root.join("github.com");
-    let orgs = std::fs::read_dir(&repos_root).map_err(|error| format!("oracle scan: failed to read ghq github root {}: {error}", repos_root.display()))?;
     let mut candidates = Vec::<(String, std::path::PathBuf)>::new();
-    for org_entry in orgs.flatten().filter(|entry| entry.path().is_dir()) {
-        let org = org_entry.file_name().to_string_lossy().to_string();
-        let Ok(repos) = std::fs::read_dir(org_entry.path()) else { continue; };
-        for repo_entry in repos.flatten().filter(|entry| entry.path().is_dir()) {
-            candidates.push((org.clone(), repo_entry.path()));
+    let flat = std::fs::read_dir(&root)
+        .ok()
+        .into_iter()
+        .flat_map(|entries| entries.flatten())
+        .filter(|entry| entry.path().is_dir() && oracle_has_fleet_home_marker(&entry.path()) && entry.file_name().to_string_lossy().ends_with("-oracle"))
+        .map(|entry| ("(fleet)".to_owned(), entry.path()))
+        .collect::<Vec<_>>();
+    if !flat.is_empty() {
+        candidates = flat;
+    } else {
+        let repos_root = root.join("github.com");
+        let orgs = std::fs::read_dir(&repos_root).map_err(|error| format!("oracle scan: failed to read ghq github root {}: {error}", repos_root.display()))?;
+        for org_entry in orgs.flatten().filter(|entry| entry.path().is_dir()) {
+            let org = org_entry.file_name().to_string_lossy().to_string();
+            let Ok(repos) = std::fs::read_dir(org_entry.path()) else { continue; };
+            for repo_entry in repos.flatten().filter(|entry| entry.path().is_dir()) {
+                candidates.push((org.clone(), repo_entry.path()));
+            }
         }
     }
     let total = candidates.len();
@@ -376,7 +387,7 @@ fn oracle_entry_from_repo(org: &str, path: &std::path::Path) -> Option<OracleEnt
     let repo = path.file_name()?.to_string_lossy().to_string();
     if !oracle_repo_path_is_oracle(path, &repo) { return None; }
     let name = repo.strip_suffix("-oracle").unwrap_or(&repo).to_owned();
-    Some(OracleEntry { org: org.to_owned(), repo, name, local_path: path.display().to_string(), has_psi: oracle_repo_has_local_signal(path), has_fleet_config: oracle_repo_has_fleet_config(path), detected_at: oracle_now_string(), ..OracleEntry::default() })
+    Some(OracleEntry { org: org.to_owned(), repo, name, local_path: path.display().to_string(), has_psi: oracle_repo_has_local_signal(path), has_fleet_config: oracle_repo_has_fleet_config(path) || oracle_has_fleet_home_marker(path), detected_at: oracle_now_string(), ..OracleEntry::default() })
 }
 
 fn oracle_entries_from_fleet(fleet: &OracleFleetEntry) -> Vec<OracleEntry> {
@@ -397,6 +408,11 @@ fn oracle_discover_one(name: &str, tmux: &mut OracleTmux) -> Option<OracleEntry>
 }
 
 fn oracle_find_filesystem(name: &str) -> Option<OracleEntry> {
+    let flat_root = ghq_root();
+    let flat_path = flat_root.join(format!("{name}-oracle"));
+    if flat_path.is_dir() && oracle_has_fleet_home_marker(&flat_path) {
+        return oracle_entry_from_repo("(fleet)", &flat_path);
+    }
     let repos_root = ghq_root().join("github.com");
     let Ok(orgs) = std::fs::read_dir(repos_root) else { return None; };
     for org in orgs.flatten().filter(|entry| entry.path().is_dir()) { let org_name = org.file_name().to_string_lossy().to_string(); let path = org.path().join(format!("{name}-oracle")); if path.is_dir() { return oracle_entry_from_repo(&org_name, &path); } }
@@ -438,6 +454,23 @@ fn oracle_read_registry() -> OracleRegistry {
     let path = oracle_registry_path();
     let raw = std::fs::read_to_string(path).or_else(|_| std::fs::read_to_string(oracle_legacy_registry_path())).unwrap_or_default();
     serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn oracle_registry_is_stale_for_root(registry: &OracleRegistry, root: &std::path::Path) -> bool {
+    !registry.ghq_root.is_empty() && registry.ghq_root != root.display().to_string()
+}
+
+fn oracle_read_registry_fresh() -> Result<OracleRegistry, String> {
+    let previous = oracle_read_registry();
+    let root = ghq_root();
+    if !oracle_registry_is_stale_for_root(&previous, &root) {
+        return Ok(previous);
+    }
+    let scanned = oracle_merge_scan_registry(oracle_scan_registry()?, &previous);
+    // A changed configured root is an explicit migration. Do not apply the old-root
+    // collapse guard to the new scan: the old rows are not evidence of a wipe.
+    oracle_write_registry(&scanned)?;
+    Ok(scanned)
 }
 
 fn oracle_write_registry(registry: &OracleRegistry) -> Result<(), String> {
@@ -489,7 +522,8 @@ fn oracle_split_repo(repo: &str, name: &str) -> (String, String) {
 fn oracle_entry_haystack(entry: &OracleEntry) -> String { format!("{} {} {} {} {}", entry.name, entry.org, entry.repo, entry.budded_from.clone().unwrap_or_default(), entry.nickname.clone().unwrap_or_default()).to_lowercase() }
 fn oracle_repo_has_fleet_config(path: &std::path::Path) -> bool { let repo = path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or_default(); oracle_fleet_entries().iter().any(|fleet| fleet.session.windows.iter().any(|window| window.repo.ends_with(repo))) }
 fn oracle_repo_has_local_signal(path: &std::path::Path) -> bool { path.join("ψ").exists() }
-fn oracle_repo_path_is_oracle(path: &std::path::Path, repo: &str) -> bool { native_repo_path_is_oracle(path, repo) || repo.ends_with("-oracle") && oracle_repo_has_local_signal(path) }
+fn oracle_has_fleet_home_marker(path: &std::path::Path) -> bool { path.join(".fleet-home").is_file() || path.join(".oracle-folder/.fleet-home").is_file() }
+fn oracle_repo_path_is_oracle(path: &std::path::Path, repo: &str) -> bool { native_repo_path_is_oracle(path, repo) || oracle_has_fleet_home_marker(path) || repo.ends_with("-oracle") && oracle_repo_has_local_signal(path) }
 fn oracle_fleet_window_oracle_name(window: &NativeFleetWindow) -> Option<String> {
     native_fleet_window_oracle_name(window).or_else(|| oracle_project_window_oracle_name(window))
 }
@@ -653,6 +687,49 @@ mod oracle_tests {
 
         assert_eq!(scanned.oracles.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), vec!["fresh"]);
         assert!(scanned.retired.is_empty());
+    }
+
+    #[test]
+    fn oracle_scan_discovers_flat_fleet_home_layout_after_root_migration() {
+        let _guard = env_test_lock();
+        let root = oracle_temp_root("flat-fleet-home");
+        let _env = oracle_test_env(&root, &root.join("royal-master-oracle"));
+        let fleet_root = root.join("royal-master-oracle");
+        for name in ["luxi-oracle", "omega-oracle", "khun-oracle"] {
+            let path = fleet_root.join(name);
+            std::fs::create_dir_all(&path).expect("oracle directory");
+            std::fs::write(path.join(".fleet-home"), path.display().to_string()).expect("fleet breadcrumb");
+        }
+
+        let scanned = oracle_scan_registry().expect("flat fleet scan");
+        assert_eq!(scanned.ghq_root, fleet_root.display().to_string());
+        assert_eq!(scanned.oracles.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), ["khun", "luxi", "omega"]);
+        assert!(scanned.oracles.iter().all(|entry| entry.has_fleet_config));
+    }
+
+    #[test]
+    fn oracle_cache_is_stale_when_persisted_root_changes() {
+        let old = OracleRegistry { ghq_root: "/old/fleet".to_owned(), ..OracleRegistry::default() };
+        assert!(oracle_registry_is_stale_for_root(&old, std::path::Path::new("/new/fleet")));
+        let current = OracleRegistry { ghq_root: "/new/fleet".to_owned(), ..OracleRegistry::default() };
+        assert!(!oracle_registry_is_stale_for_root(&current, std::path::Path::new("/new/fleet")));
+    }
+
+    #[test]
+    fn oracle_ls_rebuilds_cache_when_ghq_root_migrates() {
+        let _guard = env_test_lock();
+        let root = oracle_temp_root("cache-migration");
+        let fleet_root = root.join("royal-master-oracle");
+        let _env = oracle_test_env(&root, &fleet_root);
+        let path = fleet_root.join("luxi-oracle");
+        std::fs::create_dir_all(&path).expect("oracle directory");
+        std::fs::write(path.join(".fleet-home"), path.display().to_string()).expect("fleet breadcrumb");
+        oracle_write_registry(&OracleRegistry { ghq_root: "/old/fleet".to_owned(), oracles: vec![oracle_test_entry("old")], ..OracleRegistry::default() }).expect("old cache");
+
+        let rebuilt = oracle_read_registry_fresh().expect("automatic migration rescan");
+        assert_eq!(rebuilt.ghq_root, fleet_root.display().to_string());
+        assert_eq!(rebuilt.oracles.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), ["luxi"]);
+        assert_eq!(oracle_read_registry().ghq_root, fleet_root.display().to_string());
     }
 
     #[test]
