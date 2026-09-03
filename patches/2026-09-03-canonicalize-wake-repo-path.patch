@@ -1,7 +1,7 @@
 diff --git a/crates/maw-cli/src/core_impl/wake_target_resolution.rs b/crates/maw-cli/src/core_impl/wake_target_resolution.rs
 --- a/crates/maw-cli/src/core_impl/wake_target_resolution.rs
 +++ b/crates/maw-cli/src/core_impl/wake_target_resolution.rs
-@@
+@@ -162,3 +162,7 @@
  fn wake_exact_repo_resolution(path: std::path::PathBuf) -> WakeRepoResolution {
 +    // Fleet discovery is intentionally ghq-shaped and may return a symlink.
 +    // Launch from the physical repo so tmux/Claude cwd, trust state, and
